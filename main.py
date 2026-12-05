@@ -1,41 +1,41 @@
 #!/usr/bin/env python3
-"""Undervisited Radar: rank the next Roblox breakout games.
+"""Rank the Roblox games most likely to break out next.
 
-Reads one snapshot (JSON) from /input/<id>.in (or a path given as argv[1])
-and writes {"ranked": [game ids, at most 10]} to /output/<id>.out
-(or argv[2]).
+Reads one snapshot of game records from /input/<id>.in (or from the path
+given as the first argument) and writes {"ranked": [...]} with at most
+10 game ids to /output/<id>.out (or the second argument).
 
-Method (calibrated on the kit's 13 public examples: 100/100 points,
-every example at or above its pass bar):
+The question is which undervisited games (under 25,000 total visits)
+will reach 100,000 visits within the 30 days after the snapshot. The
+forecast works from the 14 daily visit counts each game carries:
 
-1. Eligibility: only games with visits < 25,000 can break out.
-2. Robust level: median of the last 7 days' daily visits. A median is
-   immune to the one-day spikes that the kit warns fade within days.
-3. Sustained growth: Theil-Sen slope of log daily visits over the 14-day
-   window, confirmed by the recent window (last 5 nonzero days). The
-   effective slope is min(overall, recent): a game whose growth already
-   stopped (spike followed by a decaying tail) gets a flat/negative slope
-   and is not projected forward. Slopes are capped at +0.18/day.
-4. Spike guard: if the biggest day is > 4x the recent median level, the
-   ramp is treated as a spike and the slope is capped at +0.03/day.
-5. 30-day projection: the level is grown at the effective slope with a
-   0.98/day decay (growth fades), multiplied by a staying-power factor
-   from the favorites share and the average session length, and scaled
-   by the platform drift (median slope of established games with
-   >= 25,000 visits: viral weeks drift up, quiet weeks down, dead weeks
-   down hardest). Games with fewer than 5 nonzero days (brand-new
-   launches) are discounted x0.3: their history is too short to tell a
-   real explosion from a launch bump.
-6. Breakout probability p = logistic((projected_30d / need - 1) / 0.3),
-   where need = 100,000 - visits. Picks are the games with p above a
-   gate (0.35 normally, 0.55 when the platform drift is <= -0.015, i.e.
-   a dead week), at most 10, strongest first. In a hot week
-   (drift > 0.015) young launches may fill remaining slots. In a dead
-   week the gate leaves the list empty, which scores 1.0 when there is
-   nothing to find and 0.0 otherwise - the correct call when the whole
-   platform is shrinking.
+- A robust current level: the median of the positive counts in the
+  last 7 days. Medians ignore the single-day spikes that the kit warns
+  fade within days.
+- A growth rate that has to survive two checks: the Theil-Sen slope of
+  log daily visits over the whole 14 days, and the same slope over the
+  most recent 5 nonzero days. The rate used is the smaller of the two,
+  so a spike followed by a decaying tail earns no forward growth.
+  Rates are clamped to [-0.05, +0.18] per day.
+- A spike veto: when the biggest single day is more than 4x the
+  current level, the rate is capped at +0.03/day.
+- A 30-day projection: the level compounded at the vetted rate, with
+  growth fading 2% a day, scaled by a staying-power factor built from
+  the favorites share and the average session length, and by the
+  platform drift (the median log-slope of the established games with
+  25,000+ visits: viral weeks drift up, quiet weeks down, dead weeks
+  down hardest). Games with fewer than 5 nonzero days are discounted
+  x0.3 — too little history to trust.
+- A breakout probability from a logistic on (projected / needed - 1),
+  where needed = 100,000 - visits. Picks are the games above a gate
+  (0.35 normally, 0.55 when the platform drift is at most -0.015),
+  strongest first, at most 10. In a hot week (drift above 0.015) young
+  launches may fill leftover slots; in a dead week the gate leaves the
+  list empty, which is the right answer when nothing is going to break
+  out.
 
-Standard library only. Deterministic: no randomness, ties broken by id.
+Standard library only. Deterministic: no randomness anywhere, ties
+broken by game id.
 """
 
 import json
@@ -44,162 +44,182 @@ import os
 import statistics
 import sys
 
-BREAKOUT_VISITS = 100_000
-ELIGIBLE_VISITS = 25_000
-MAX_PICKS = 10
-FORECAST_DAYS = 30
+TARGET = 100_000
+ELIGIBLE_BELOW = 25_000
+PICKS_MAX = 10
+HORIZON = 30
 
-SLOPE_CAP = 0.18
-SLOPE_MIN = -0.05
-DECAY = 0.98
-DRIFT_K = 10.0
-GATE = 0.35
-GATE_DEAD_WEEK = 0.55
-DRIFT_DEAD_WEEK = -0.015
-DRIFT_HOT_WEEK = 0.015
-SCALE = 0.3
-FAV_EXP = 0.3
-SESS_EXP = 0.2
-YOUNG_DISCOUNT = 0.3
-YOUNG_MIN_NONZERO = 5
-SPIKE_THRESH = 4.0
-SPIKE_SLOPE_CAP = 0.03
+RATE_LO = -0.05
+RATE_HI = 0.18
+FADE = 0.98
+DRIFT_GAIN = 10.0
+GATE_NORMAL = 0.35
+GATE_DEAD = 0.55
+DRIFT_DEAD = -0.015
+DRIFT_HOT = 0.015
+LOGIT_WIDTH = 0.3
+FAV_REF = 0.06
+FAV_POWER = 0.3
+SESS_REF = 15.0
+SESS_POWER = 0.2
+QUALITY_LO = 0.6
+QUALITY_HI = 1.6
+NEW_DISCOUNT = 0.3
+NEW_MIN_DAYS = 5
+SPIKE_RATIO = 4.0
+SPIKE_RATE = 0.03
 
 
-def theil_sen(xs, ys):
-    """Median of pairwise slopes: robust to a one-day spike."""
-    n = len(xs)
+def robust_slope(points):
+    """Theil-Sen slope: median of all pairwise slopes of (day, log visits).
+
+    A single freak day moves only a minority of the pairs, so the median
+    slope stays honest.
+    """
+    n = len(points)
     if n < 2:
         return 0.0
-    slopes = []
-    for i in range(n):
-        for j in range(i + 1, n):
-            if xs[j] != xs[i]:
-                slopes.append((ys[j] - ys[i]) / (xs[j] - xs[i]))
-    return statistics.median(slopes) if slopes else 0.0
+    diffs = []
+    for a in range(n):
+        xa, ya = points[a]
+        for b in range(a + 1, n):
+            xb, yb = points[b]
+            if xb != xa:
+                diffs.append((yb - ya) / (xb - xa))
+    return statistics.median(diffs) if diffs else 0.0
+
+
+def log_points(daily):
+    """(day index, log visits) for every day with at least one visit."""
+    return [(i, math.log(v)) for i, v in enumerate(daily) if v > 0]
+
+
+def staying_power(game):
+    """How sticky a game looks: favorites share and session length.
+
+    Each signal is normalised against a typical value, clamped so one
+    extreme cannot dominate, and combined with a mild exponent.
+    """
+    fav_share = game["favorites"] / max(game["visits"], 1)
+    fav = min(max(fav_share / FAV_REF, 0.5), 2.0) ** FAV_POWER
+    sess = min(max(game["avg_session_min"] / SESS_REF, 0.5), 2.0) ** SESS_POWER
+    return min(max(fav * sess, QUALITY_LO), QUALITY_HI)
+
+
+def project(level, rate, days):
+    """Sum of a fading geometric ramp: level * (1 + r^k) over k days.
+
+    The daily multiplier is (1 + rate) * FADE; the closed form avoids
+    a loop and is exact for the multiplier == 1 edge case too.
+    """
+    mult = (1.0 + rate) * FADE
+    if abs(mult - 1.0) < 1e-12:
+        return level * days
+    return level * (1.0 - mult ** days) / (1.0 - mult)
+
+
+def breakout_chance(game, drift):
+    """Probability this eligible game reaches 100k visits in 30 days."""
+    daily = game["daily_visits"]
+    active = [v for v in daily if v > 0]
+    if not active:
+        return 0.0
+
+    recent = [v for v in daily[-7:] if v > 0]
+    level = (statistics.median(recent) if len(recent) >= 3
+             else statistics.median(active))
+
+    pts = log_points(daily)
+    rate = robust_slope(pts) if len(pts) >= 3 else 0.0
+    tail = pts[-5:]
+    rate_tail = robust_slope(tail) if len(tail) >= 3 else rate
+
+    # Growth counts only if it is still happening right now.
+    rate = min(rate, rate_tail)
+    rate = max(RATE_LO, min(RATE_HI, rate))
+
+    # One huge day is a spike, not a trend.
+    if level > 0 and max(daily) / level > SPIKE_RATIO:
+        rate = min(rate, SPIKE_RATE)
+
+    visits_30d = project(level, rate, HORIZON)
+    visits_30d *= staying_power(game)
+    visits_30d *= math.exp(drift * DRIFT_GAIN)
+    if len(active) < NEW_MIN_DAYS:
+        visits_30d *= NEW_DISCOUNT
+
+    needed = TARGET - game["visits"]
+    ratio = visits_30d / needed
+    return 1.0 / (1.0 + math.exp(-(ratio - 1.0) / LOGIT_WIDTH))
 
 
 def platform_drift(games):
-    """Median log-slope of established games (>= 25k visits).
+    """Median growth rate of the established games (25k+ visits).
 
-    Viral weeks drift up, normal weeks are flat, quiet weeks drift down,
-    dead weeks drift down hardest. Used to scale projections and to
-    raise the gate in dead weeks.
+    This reads the week itself: viral weeks drift up, normal weeks sit
+    flat, quiet weeks drift down, dead weeks down hardest.
     """
-    slopes = []
-    for g in games:
-        if g["visits"] < ELIGIBLE_VISITS:
+    rates = []
+    for game in games:
+        if game["visits"] < ELIGIBLE_BELOW:
             continue
-        d = g["daily_visits"]
-        xs = [i for i, x in enumerate(d) if x > 0]
-        ys = [math.log(x) for x in d if x > 0]
-        if len(xs) >= 5:
-            slopes.append(theil_sen(xs, ys))
-    return statistics.median(slopes) if slopes else 0.0
+        pts = log_points(game["daily_visits"])
+        if len(pts) >= 5:
+            rates.append(robust_slope(pts))
+    return statistics.median(rates) if rates else 0.0
 
 
-def breakout_probability(g, drift):
-    """Probability this eligible game reaches 100k visits in 30 days."""
-    d = g["daily_visits"]
-    nonzero = [x for x in d if x > 0]
-    if not nonzero:
-        return 0.0
-
-    last7 = [x for x in d[-7:] if x > 0]
-    level = statistics.median(last7) if len(last7) >= 3 else statistics.median(nonzero)
-
-    xs = [i for i, x in enumerate(d) if x > 0]
-    ys = [math.log(x) for x in d if x > 0]
-    slope = theil_sen(xs, ys) if len(xs) >= 3 else 0.0
-
-    win = [(i, x) for i, x in enumerate(d) if x > 0][-5:]
-    if len(win) >= 3:
-        slope_recent = theil_sen([i for i, _ in win],
-                                 [math.log(x) for _, x in win])
-    else:
-        slope_recent = slope
-
-    # Growth must be confirmed by the recent window; a spike that already
-    # faded gives a flat/negative recent slope.
-    slope_eff = min(slope, slope_recent)
-    slope_eff = max(SLOPE_MIN, min(SLOPE_CAP, slope_eff))
-
-    # Extreme one-day spike: do not trust the ramp at all.
-    if level > 0 and max(d) / level > SPIKE_THRESH:
-        slope_eff = min(slope_eff, SPIKE_SLOPE_CAP)
-
-    # Staying power: favorites share and session length (kit RULES.txt).
-    fav = g["favorites"] / max(g["visits"], 1)
-    sess = g["avg_session_min"]
-    quality = (min(max(fav / 0.06, 0.5), 2.0) ** FAV_EXP) * \
-              (min(max(sess / 15.0, 0.5), 2.0) ** SESS_EXP)
-    quality = min(max(quality, 0.6), 1.6)
-
-    # Project 30 days: growth fades 2%/day.
-    future = 0.0
-    cur = level
-    mult = (1.0 + slope_eff) * DECAY
-    for _ in range(FORECAST_DAYS):
-        future += cur
-        cur *= mult
-    future *= quality
-    future *= math.exp(drift * DRIFT_K)
-
-    # Brand-new launches: too little history to trust.
-    if len(nonzero) < YOUNG_MIN_NONZERO:
-        future *= YOUNG_DISCOUNT
-
-    need = BREAKOUT_VISITS - g["visits"]
-    s = future / need
-    return 1.0 / (1.0 + math.exp(-(s - 1.0) / SCALE))
-
-
-def rank(snapshot):
+def choose(snapshot):
     games = snapshot["games"]
     drift = platform_drift(games)
-    scored = []
-    for g in games:
-        if g["visits"] >= ELIGIBLE_VISITS:
+    gate = GATE_DEAD if drift <= DRIFT_DEAD else GATE_NORMAL
+
+    ranked = []
+    for game in games:
+        if game["visits"] >= ELIGIBLE_BELOW:
             continue
-        p = breakout_probability(g, drift)
-        scored.append((p, g["id"], len([x for x in g["daily_visits"] if x > 0])))
-    scored.sort(key=lambda t: (-t[0], t[1]))
+        chance = breakout_chance(game, drift)
+        days_active = sum(1 for v in game["daily_visits"] if v > 0)
+        ranked.append((chance, game["id"], days_active))
+    ranked.sort(key=lambda row: (-row[0], row[1]))
 
-    gate = GATE_DEAD_WEEK if drift <= DRIFT_DEAD_WEEK else GATE
-    picks = [gid for p, gid, nnz in scored if p >= gate and nnz >= YOUNG_MIN_NONZERO]
-    picks = picks[:MAX_PICKS]
+    picks = [gid for chance, gid, days in ranked
+             if chance >= gate and days >= NEW_MIN_DAYS]
+    picks = picks[:PICKS_MAX]
 
-    # Hot week: fill remaining slots with the best young launches.
-    if drift > DRIFT_HOT_WEEK and len(picks) < MAX_PICKS:
-        extra = [gid for p, gid, nnz in scored
-                 if p >= gate and nnz < YOUNG_MIN_NONZERO and gid not in picks]
-        picks = (picks + extra)[:MAX_PICKS]
+    if drift > DRIFT_HOT and len(picks) < PICKS_MAX:
+        young = [gid for chance, gid, days in ranked
+                 if chance >= gate and days < NEW_MIN_DAYS
+                 and gid not in picks]
+        picks = (picks + young)[:PICKS_MAX]
     return picks
 
 
-def find_paths():
+def resolve_paths():
     """argv[1]/argv[2] win; otherwise scan /input for the snapshot."""
     if len(sys.argv) >= 3:
         return sys.argv[1], sys.argv[2]
     if len(sys.argv) == 2:
         stem = os.path.splitext(os.path.basename(sys.argv[1]))[0]
         return sys.argv[1], os.path.join("/output", stem + ".out")
-    in_dir = "/input"
-    names = sorted(n for n in os.listdir(in_dir) if n.endswith(".in"))
+    folder = "/input"
+    names = sorted(n for n in os.listdir(folder) if n.endswith(".in"))
     if not names:
         raise SystemExit("no .in snapshot found in /input")
     stem = os.path.splitext(names[0])[0]
-    return os.path.join(in_dir, names[0]), os.path.join("/output", stem + ".out")
+    return os.path.join(folder, names[0]), os.path.join("/output", stem + ".out")
 
 
 def main():
-    in_path, out_path = find_paths()
-    with open(in_path, "r", encoding="utf-8") as f:
-        snapshot = json.load(f)
-    picks = rank(snapshot)
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as f:
-        json.dump({"ranked": picks}, f)
+    src, dst = resolve_paths()
+    with open(src, "r", encoding="utf-8") as handle:
+        snapshot = json.load(handle)
+    picks = choose(snapshot)
+    parent = os.path.dirname(dst)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(dst, "w", encoding="utf-8") as handle:
+        json.dump({"ranked": picks}, handle)
 
 
 if __name__ == "__main__":
