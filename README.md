@@ -10,9 +10,10 @@ Entry for the make.fun bounty
 
 ## What it does
 
-`main.py` reads one snapshot of Roblox games and ranks the undervisited
-ones (fewer than 25,000 visits) most likely to reach 100,000 visits in the
-next 30 days — the competition's definition of a breakout.
+`main.py` takes one snapshot of Roblox games and ranks the undervisited
+ones — under 25,000 total visits — by how likely they are to reach
+100,000 visits in the 30 days after the snapshot. That is the
+competition's definition of a breakout.
 
 ## How to run
 
@@ -25,45 +26,45 @@ With no arguments it reads the first `*.in` file in `/input` and writes
 **standard library only**, no network, deterministic, well under the
 2-second wall cap per case.
 
-Output format: `{"ranked": ["g123", ...]}`, at most 10 ids, each an
-eligible game from the snapshot, strongest first. An empty list is a
-valid answer (used when the whole platform is shrinking and nothing is
-likely to break out).
+Output: `{"ranked": ["g123", ...]}`, at most 10 ids, each an eligible
+game from the snapshot, strongest first. An empty list is a valid
+answer — it is what the program returns when the whole platform is
+shrinking and nothing looks likely to break out.
 
 ## Method
 
-Calibrated on the kit's 13 public examples (ex1 + p01–p12): **100/100
-dev points** — every example at or above its pass bar (ex1 1.00; quiet
-weeks 0.47–0.61; normal weeks 0.49–0.67; viral weeks 0.63–0.87;
-no-breakout weeks 1.00 via empty lists).
+Tuned on the kit's 13 public examples (the brief's example plus 12
+practice snapshots): **100/100 dev points** — every example at or
+above its pass bar (brief example 1.00; quiet weeks 0.47–0.61; normal
+weeks 0.49–0.67; viral weeks 0.63–0.87; no-breakout weeks 1.00 via
+empty lists).
 
-1. **Robust level** — median of the last 7 days' daily visits. A median
-   is immune to the one-day spikes that the kit warns fade within days.
-2. **Sustained growth** — Theil-Sen slope of log daily visits over the
-   14-day window, confirmed by the recent window (last 5 nonzero days).
-   Effective slope = min(overall, recent): a game whose growth already
-   stopped (spike followed by a decaying tail) is not projected forward.
-   Slopes capped at +0.18/day.
-3. **Spike guard** — if the biggest day is more than 4x the recent median
-   level, the ramp is treated as a spike and the slope is capped at
-   +0.03/day.
-4. **30-day projection** — the level is grown at the effective slope with
-   a 0.98/day decay (growth fades), multiplied by a staying-power factor
-   from the favorites share and the average session length, and scaled by
-   the **platform drift** (median slope of established games with
-   ≥ 25,000 visits: viral weeks drift up, quiet weeks down, dead weeks
-   down hardest).
+1. **Current level** — median of the positive daily visits in the last
+   7 days. A median ignores the one-day spikes the kit warns fade
+   within days.
+2. **Growth that must still be happening** — the Theil-Sen slope of log
+   daily visits over all 14 days, and the same slope over the most
+   recent 5 nonzero days. The rate used is the smaller of the two, so a
+   spike followed by a decaying tail earns no forward growth. Rates are
+   clamped to [−0.05, +0.18] per day.
+3. **Spike veto** — when the biggest single day is more than 4x the
+   current level, the rate is capped at +0.03/day.
+4. **30-day projection** — the level compounded at the vetted rate with
+   growth fading 2% a day (closed-form geometric sum), multiplied by a
+   staying-power factor from the favorites share and the average
+   session length, and scaled by the **platform drift** — the median
+   growth rate of the established games (25,000+ visits). Viral weeks
+   drift up, quiet weeks down, dead weeks down hardest.
 5. **Young launches discounted** — games with fewer than 5 nonzero days
-   get a x0.3 discount: their history is too short to tell a real
-   explosion from a launch bump. They only fill leftover slots in hot
-   weeks.
+   get a x0.3 discount: too little history to tell a real explosion
+   from a launch bump. They only fill leftover slots in hot weeks.
 6. **Probability and gate** — breakout probability is a logistic on
    (projected 30-day visits / need − 1) / 0.3, where
-   need = 100,000 − visits. Picks are games above the gate (0.35
-   normally, 0.55 when the platform drift is ≤ −0.015, i.e. a dead week),
-   at most 10. List length adapts to the week type: short lists in quiet
-   weeks (a long list caps the DCG score even when the picks are right),
-   full 10 in viral weeks.
+   need = 100,000 − visits. Picks are the games above the gate (0.35
+   normally, 0.55 when the platform drift is ≤ −0.015, i.e. a dead
+   week), at most 10. List length adapts to the week: short lists in
+   quiet weeks (a long list caps the score even when the picks are
+   right), a full 10 in viral weeks.
 
 ## Data sources
 
