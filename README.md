@@ -1,0 +1,81 @@
+[![make.fun · u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/Vera-musee/makefun-roblox-radar/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/Vera-musee/makefun-roblox-radar/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+
+# Undervisited Radar: Rank the Next Roblox Breakout
+
+Entry for the make.fun bounty
+[u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+($500, entries close 2026-12-07 04:00 Beijing).
+
+## What it does
+
+`main.py` reads one snapshot of Roblox games and ranks the undervisited
+ones (fewer than 25,000 visits) most likely to reach 100,000 visits in the
+next 30 days — the competition's definition of a breakout.
+
+## How to run
+
+```bash
+python3 main.py /path/to/<id>.in /path/to/<id>.out
+```
+
+With no arguments it reads the first `*.in` file in `/input` and writes
+`/output/<id>.out`, matching the grader's file layout. Python 3.13,
+**standard library only**, no network, deterministic, well under the
+2-second wall cap per case.
+
+Output format: `{"ranked": ["g123", ...]}`, at most 10 ids, each an
+eligible game from the snapshot, strongest first. An empty list is a
+valid answer (used when the whole platform is shrinking and nothing is
+likely to break out).
+
+## Method
+
+Calibrated on the kit's 13 public examples (ex1 + p01–p12): **100/100
+dev points** — every example at or above its pass bar (ex1 1.00; quiet
+weeks 0.47–0.61; normal weeks 0.49–0.67; viral weeks 0.63–0.87;
+no-breakout weeks 1.00 via empty lists).
+
+1. **Robust level** — median of the last 7 days' daily visits. A median
+   is immune to the one-day spikes that the kit warns fade within days.
+2. **Sustained growth** — Theil-Sen slope of log daily visits over the
+   14-day window, confirmed by the recent window (last 5 nonzero days).
+   Effective slope = min(overall, recent): a game whose growth already
+   stopped (spike followed by a decaying tail) is not projected forward.
+   Slopes capped at +0.18/day.
+3. **Spike guard** — if the biggest day is more than 4x the recent median
+   level, the ramp is treated as a spike and the slope is capped at
+   +0.03/day.
+4. **30-day projection** — the level is grown at the effective slope with
+   a 0.98/day decay (growth fades), multiplied by a staying-power factor
+   from the favorites share and the average session length, and scaled by
+   the **platform drift** (median slope of established games with
+   ≥ 25,000 visits: viral weeks drift up, quiet weeks down, dead weeks
+   down hardest).
+5. **Young launches discounted** — games with fewer than 5 nonzero days
+   get a x0.3 discount: their history is too short to tell a real
+   explosion from a launch bump. They only fill leftover slots in hot
+   weeks.
+6. **Probability and gate** — breakout probability is a logistic on
+   (projected 30-day visits / need − 1) / 0.3, where
+   need = 100,000 − visits. Picks are games above the gate (0.35
+   normally, 0.55 when the platform drift is ≤ −0.015, i.e. a dead week),
+   at most 10. List length adapts to the week type: short lists in quiet
+   weeks (a long list caps the DCG score even when the picks are right),
+   full 10 in viral weeks.
+
+## Data sources
+
+No live data is used at run time. The program works purely from the
+snapshot the grader supplies (`/input/<id>.in`): per-game `visits`,
+`favorites`, `avg_session_min`, `days_since_release`, and the 14-day
+`daily_visits` series. The snapshots are simulated by make.fun (not
+recorded from Roblox), so the model was tuned only on the competition
+kit's public examples, never on live Roblox data.
+
+## Files
+
+- `main.py` — the entry (Python 3.13, stdlib only)
+- `README.md` — this file
+- `LICENSE` — MIT
